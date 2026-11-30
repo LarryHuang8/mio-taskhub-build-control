@@ -1,0 +1,337 @@
+name: Build audited mio-taskhub Windows x64 portable
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mio-taskhub-windows-x64-pinned
+  cancel-in-progress: false
+
+jobs:
+  portable:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      MIO_SOURCE_SHA: ded747d1fab2f0cd1a1b05b59350817113883958
+      MIO_UPDATE_DISABLED: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      UV_NO_CONFIG: '1'
+      UV_PYTHON_DOWNLOADS: never
+    steps:
+      - name: Checkout build workflow and reviewed tool lock
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: controls
+          persist-credentials: false
+
+      - name: Require GitHub hosted Windows x64 and approved PyInstaller lock
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') {
+            throw 'GitHub-hosted Windows X64 runner required'
+          }
+          $lock = Join-Path $env:GITHUB_WORKSPACE 'controls/.github/build/pyinstaller-windows-x64.lock.txt'
+          $digestFile = "$lock.sha256"
+          if (!(Test-Path -LiteralPath $lock -PathType Leaf) -or !(Test-Path -LiteralPath $digestFile -PathType Leaf)) {
+            throw 'PyInstaller build is blocked: commit the reviewed Windows x64/Python 3.12 tool lock and its SHA-256 first.'
+          }
+          $expected = (Get-Content -Raw -LiteralPath $digestFile).Trim()
+          $actual = (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash
+          if ($expected -notmatch '^[0-9a-fA-F]{64}$' -or $expected -ne $actual) { throw 'Invalid PyInstaller tool lock digest' }
+          $lines = @(Get-Content -LiteralPath $lock | Where-Object { $_ -notmatch '^\s*(?:#.*)?$' })
+          if (!$lines.Count -or @($lines | Where-Object { $_ -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*==[0-9][A-Za-z0-9.+-]*(?: --hash=sha256:[0-9a-f]{64})+$' }).Count) {
+            throw 'Tool lock must contain only exact package versions and SHA-256 hashes, one package per line'
+          }
+          $pin = @($lines | Where-Object { $_ -match '^pyinstaller==([0-9]+\.[0-9]+\.[0-9]+) ' })
+          if ($pin.Count -ne 1) { throw 'Exactly one reviewed PyInstaller version is required' }
+          $version = [regex]::Match($pin[0], '^pyinstaller==([0-9]+\.[0-9]+\.[0-9]+) ').Groups[1].Value
+          "MIO_TOOL_LOCK=$lock" >> $env:GITHUB_ENV
+          "MIO_TOOL_LOCK_SHA=$actual" >> $env:GITHUB_ENV
+          "MIO_PYINSTALLER_VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Checkout the public upstream by full SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: mldlbs/mio-taskhub
+          ref: ded747d1fab2f0cd1a1b05b59350817113883958
+          path: upstream
+          fetch-depth: 1
+          persist-credentials: false
+          submodules: false
+          lfs: false
+
+      - name: Python 3.12.14 x64
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12.14'
+          architecture: x64
+          check-latest: false
+
+      - name: Node 22.22.2 x64
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22.22.2'
+          architecture: x64
+          check-latest: false
+          package-manager-cache: false
+
+      - name: Verify source, locks and toolchain architecture
+        working-directory: upstream
+        run: |
+          $head = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -ne $env:MIO_SOURCE_SHA) { throw 'Wrong upstream SHA' }
+          $dirty = @(git status --porcelain=v1 --untracked-files=all)
+          if ($LASTEXITCODE -ne 0 -or $dirty.Count) { throw 'Upstream worktree is dirty' }
+          $audit = @'
+          import hashlib, json, platform, subprocess, sys, tomllib
+          from pathlib import Path
+          from urllib.parse import urlparse
+
+          expected = {
+              'uv.lock': 'd4782e3a67de50b2bb660b89b3b545429843c739cc037bf5e094af30ae108d16',
+              'pyproject.toml': 'a53583ba85290b0618fb5c14b031817beb0143b9108134715a273c56d8c9101d',
+              'web/package-lock.json': 'b5eac8da2c58d3dc5861326bc2d8c70215d6d9a71e3f8dbd7898f673123c5df6',
+              'web/package.json': '3c683828756f47bbff01ea9d007217b881aa122d2a2b922281e9c9a41dec5a84',
+              'mio-taskhub.spec': 'a9625698ad762dbd7499c33bc0e624be0d088dc137941969bcdf7a01fa8e5bc3',
+          }
+          def check(condition, text):
+              if not condition:
+                  raise SystemExit(text)
+
+          check(sys.version_info[:3] == (3, 12, 14) and platform.machine().lower() in {'amd64', 'x86_64'},
+                'Expected Python 3.12.14 x64')
+          for path, digest in expected.items():
+              raw = subprocess.check_output(['git', 'cat-file', 'blob', f'HEAD:{path}'])
+              checkout = Path(path).read_bytes().replace(b'\r\n', b'\n')
+              check(hashlib.sha256(raw).hexdigest() == digest and checkout == raw,
+                    f'Pinned source file differs: {path}')
+              print(f'{digest}  {path}')
+          for pkg in tomllib.loads(Path('uv.lock').read_text(encoding='utf-8'))['package']:
+              source = pkg['source']
+              if 'registry' not in source:
+                  check(pkg['name'] == 'mio-taskhub' and source == {'editable': '.'}, 'Unexpected local Python dependency')
+                  continue
+              check(source['registry'] == 'https://pypi.org/simple', 'Unexpected Python package index')
+              for item in pkg.get('wheels', []) + ([pkg['sdist']] if 'sdist' in pkg else []):
+                  url = urlparse(item['url'])
+                  check(url.scheme == 'https' and url.netloc == 'files.pythonhosted.org'
+                        and item.get('hash', '').startswith('sha256:'), 'Unexpected Python artifact')
+          lock = json.loads(Path('web/package-lock.json').read_text(encoding='utf-8'))
+          for name, pkg in lock['packages'].items():
+              if not name:
+                  continue
+              url = urlparse(pkg['resolved'])
+              check(url.scheme == 'https' and url.netloc in {'registry.npmjs.org', 'registry.npmmirror.com'}
+                    and pkg.get('integrity', '').startswith('sha512-'), f'Unreviewed npm source or SRI: {name}')
+          check('node_modules/@esbuild/win32-x64' in lock['packages']
+                and 'node_modules/@rollup/rollup-win32-x64-msvc' in lock['packages'], 'Windows packages missing')
+          '@
+          $audit | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Source and lock gate failed' }
+          $node = node -p "process.version + ' ' + process.platform + ' ' + process.arch"
+          if ($LASTEXITCODE -ne 0 -or $node -ne 'v22.22.2 win32 x64') { throw 'Wrong Node version or architecture' }
+          python --version
+          if ($LASTEXITCODE -ne 0) { throw 'Python version probe failed' }
+          node --version
+          if ($LASTEXITCODE -ne 0) { throw 'Node version probe failed' }
+          npm --version
+          if ($LASTEXITCODE -ne 0) { throw 'npm version probe failed' }
+
+      - name: Prepare hash-locked Python build environment
+        working-directory: upstream
+        run: |
+          $wheel = Join-Path $env:RUNNER_TEMP 'uv-0.9.26-py3-none-win_amd64.whl'
+          Invoke-WebRequest -ErrorAction Stop -Uri 'https://files.pythonhosted.org/packages/07/5d/eb80c6eff2a9f7d5cf35ec84fda323b74aa0054145db28baf72d35a7a301/uv-0.9.26-py3-none-win_amd64.whl' -OutFile $wheel
+          if ((Get-FileHash -LiteralPath $wheel -Algorithm SHA256).Hash -ne '0315fc321f5644b12118f9928086513363ed9b29d74d99f1539fda1b6b5478ab') {
+            throw 'uv wheel digest mismatch'
+          }
+          $uvDir = Join-Path $env:RUNNER_TEMP 'mio-uv'
+          $buildDir = Join-Path $env:RUNNER_TEMP 'mio-build-python'
+          python -m venv $uvDir
+          if ($LASTEXITCODE -ne 0) { throw 'uv environment creation failed' }
+          & "$uvDir/Scripts/python.exe" -m pip --isolated install --no-index --no-deps $wheel
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned uv install failed' }
+          $uv = Join-Path $uvDir 'Scripts/uv.exe'
+          & $uv --version
+          if ($LASTEXITCODE -ne 0) { throw 'uv version probe failed' }
+          $requirements = Join-Path $env:RUNNER_TEMP 'mio-runtime.lock.txt'
+          & $uv export --locked --no-dev --no-emit-project --output-file $requirements
+          if ($LASTEXITCODE -ne 0) { throw 'uv.lock export failed; no unlocked fallback' }
+          python -m venv $buildDir
+          if ($LASTEXITCODE -ne 0) { throw 'Build environment creation failed' }
+          $buildPython = Join-Path $buildDir 'Scripts/python.exe'
+          & $buildPython -m pip --isolated install --require-hashes --only-binary=:all: --index-url https://pypi.org/simple -r $requirements -r $env:MIO_TOOL_LOCK
+          if ($LASTEXITCODE -ne 0) { throw 'Locked dependency install failed' }
+          & $buildPython -m pip --isolated check
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency compatibility check failed' }
+          $actual = (& $buildPython -m PyInstaller --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $env:MIO_PYINSTALLER_VERSION) { throw 'Wrong PyInstaller version' }
+          "MIO_BUILD_PYTHON=$buildPython" >> $env:GITHUB_ENV
+          "MIO_RUNTIME_LOCK_HASH=$((Get-FileHash -LiteralPath $requirements).Hash)" >> $env:GITHUB_ENV
+
+      - name: Verify tool lock and runtime lock merge without conflict
+        working-directory: upstream
+        run: |
+          & $env:MIO_BUILD_PYTHON -m pip --isolated check
+          if ($LASTEXITCODE -ne 0) { throw 'Merged tool lock + runtime lock dependency conflict' }
+          $verifyVersions = @'
+          import importlib.metadata as md
+          # 工具锁 8 项必须在同一环境中就位且版本精确；six/packaging 由 uv.lock 导出，不重复声明
+          expected = {
+              'pyinstaller': '6.22.3',
+              'pyinstaller-hooks-contrib': '2026.10',
+              'altgraph': '0.17.5',
+              'pefile': '2024.8.26',
+              'pywin32-ctypes': '0.2.3',
+              'setuptools': '84.2.1',
+              'pystray': '0.19.5',
+              'pillow': '12.3.0',
+          }
+          for name, ver in expected.items():
+              got = md.version(name)
+              if got != ver:
+                  raise SystemExit(f'{name}: expected {ver}, got {got}')
+              print(f'OK {name}=={got}')
+          for name in ('six', 'packaging'):
+              print(f'OK {name}=={md.version(name)} (from uv.lock export)')
+          '@
+          $verifyVersions | & $env:MIO_BUILD_PYTHON -
+          if ($LASTEXITCODE -ne 0) { throw 'Tool lock version verification failed' }
+
+      - name: Verify tray dependencies importable before build
+        working-directory: upstream
+        run: |
+          $trayCheck = @'
+          import pystray
+          import PIL
+          import PIL.Image
+          import PIL._imaging
+          import PIL._imagingft
+          print('OK pystray', getattr(pystray, '__version__', '?'))
+          print('OK PIL', PIL.__version__)
+          print('OK PIL._imaging')
+          print('OK PIL._imagingft')
+          '@
+          $trayCheck | & $env:MIO_BUILD_PYTHON -
+          if ($LASTEXITCODE -ne 0) { throw 'Tray dependencies (pystray/Pillow/PIL._imaging/PIL._imagingft) not importable; refusing to build a tray-less product' }
+
+      - name: Build frontend from package-lock.json
+        working-directory: upstream/web
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw 'npm ci failed' }
+          npm run build
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath 'dist/index.html' -PathType Leaf)) { throw 'Frontend build failed' }
+
+      - name: Build portable COLLECT only
+        working-directory: upstream
+        run: |
+          $dist = Join-Path $env:RUNNER_TEMP 'mio-dist'
+          $work = Join-Path $env:RUNNER_TEMP 'mio-pyinstaller-work'
+          & $env:MIO_BUILD_PYTHON -m PyInstaller --noconfirm --clean --distpath $dist --workpath $work mio-taskhub.spec
+          if ($LASTEXITCODE -ne 0) { throw 'Portable PyInstaller build failed' }
+          git diff --exit-code HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Build changed tracked upstream source or locks' }
+          "MIO_COLLECT=$(Join-Path $dist 'mio-taskhub-v3')" >> $env:GITHUB_ENV
+
+      - name: Verify COLLECT, package ZIP and write provenance
+        working-directory: upstream
+        run: |
+          $archive = @'
+          import hashlib, os, platform, stat, struct, subprocess, sys, zipfile
+          from pathlib import Path
+
+          root = Path(os.environ['MIO_COLLECT'])
+          exe = root / 'TaskHub.exe'
+          internal = root / '_internal'
+          def check(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+          check(exe.is_file() and internal.is_dir(), 'Expected TaskHub.exe plus full _internal directory')
+          check(any(internal.rglob('python312.dll')), 'Missing embedded CPython 3.12 DLL')
+          check(any(internal.rglob('index.html')), 'Missing bundled frontend')
+          pe = exe.read_bytes()
+          check(pe[:2] == b'MZ', 'Missing DOS/PE signature')
+          pe_offset = struct.unpack_from('<I', pe, 0x3c)[0]
+          check(pe[pe_offset:pe_offset+4] == b'PE\0\0' and struct.unpack_from('<H', pe, pe_offset+4)[0] == 0x8664,
+                'TaskHub.exe is not Windows x64')
+          def entries(directory):
+              for entry in sorted(directory.iterdir(), key=lambda p: p.name):
+                  attr = entry.lstat().st_file_attributes
+                  check(not attr & stat.FILE_ATTRIBUTE_REPARSE_POINT, f'Reparse point: {entry.name}')
+                  if entry.is_dir():
+                      yield entry
+                      yield from entries(entry)
+                  else:
+                      check(entry.is_file(), f'Not a regular file: {entry.name}')
+                      yield entry
+          check(not root.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT, 'Invalid COLLECT root')
+          paths = list(entries(root))
+          check(any(p.is_file() for p in internal.iterdir()), 'Missing bundled runtime files')
+          for item in paths:
+              label = item.name.lower()
+              check(not label.startswith('.env') and label not in {'credentials.json', 'auth.json', 'taskhub.db', 'workbuddy.db'}
+                    and not label.endswith(('.sqlite', '.sqlite3', '-wal', '-shm'))
+                    and label not in {'mio-taskhub-setup.exe', 'setup-agent.ps1', 'setup-codebuddy.ps1'},
+                    f'Unexpected file in COLLECT: {item.name}')
+          output = Path(os.environ['RUNNER_TEMP']) / 'mio-artifact'
+          output.mkdir()
+          archive = output / 'mio-taskhub-ded747d-win-x64.zip'
+          def zip_name(item):
+              relative = item.relative_to(root.parent).as_posix()
+              return relative + ('/' if item.is_dir() else '')
+          with zipfile.ZipFile(archive, 'x', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+              for item in paths:
+                  zf.write(item, zip_name(item))
+          with zipfile.ZipFile(archive, 'r') as zf:
+              check(zf.testzip() is None and set(zf.namelist()) == {zip_name(p) for p in paths}, 'ZIP verification failed')
+          with archive.open('rb') as f:
+              sha = hashlib.file_digest(f, 'sha256').hexdigest()
+          (output / 'SHA256SUMS.txt').write_text(f'{sha}  {archive.name}\n', encoding='ascii')
+          def version(args):
+              return subprocess.check_output(args, text=True).strip()
+          node = version(['node.exe', '--version'])
+          npm_tree = Path(subprocess.check_output(['node.exe', '-p', 'process.execPath'], text=True).strip()).parent
+          npm = version([str(npm_tree / 'node.exe'), str(npm_tree / 'node_modules/npm/bin/npm-cli.js'), '--version'])
+          pyinstaller = version([sys.executable, '-m', 'PyInstaller', '--version'])
+          manifest = [
+              '# BUILD-MANIFEST', '',
+              '- Source: https://github.com/mldlbs/mio-taskhub',
+              f"- Source SHA: {os.environ['MIO_SOURCE_SHA']}",
+              f"- Workflow SHA: {os.environ['GITHUB_SHA']}",
+              f"- Run ID / attempt: {os.environ['GITHUB_RUN_ID']} / {os.environ['GITHUB_RUN_ATTEMPT']}",
+              f"- Runner: {os.environ['RUNNER_ENVIRONMENT']} windows-2022 {platform.machine()}",
+              f"- Image: {os.environ.get('ImageOS', 'unknown')} {os.environ.get('ImageVersion', 'unknown')}",
+              f'- Python: {platform.python_version()}', f'- Node: {node}', f'- npm: {npm}',
+              '- uv: 0.9.26', f'- PyInstaller: {pyinstaller}',
+              f"- PyInstaller dependency lock SHA-256: {os.environ['MIO_TOOL_LOCK_SHA'].lower()}",
+              f"- Exported runtime lock SHA-256: {os.environ['MIO_RUNTIME_LOCK_HASH'].lower()}",
+              '- uv.lock Git-blob SHA-256: d4782e3a67de50b2bb660b89b3b545429843c739cc037bf5e094af30ae108d16',
+              '- package-lock.json Git-blob SHA-256: b5eac8da2c58d3dc5861326bc2d8c70215d6d9a71e3f8dbd7898f673123c5df6',
+              f'- COLLECT: {root.name}, {sum(p.is_file() for p in paths)} files',
+              f'- ZIP: {archive.name} ({archive.stat().st_size} bytes)',
+              f'- ZIP SHA-256: {sha}',
+              '- Scope: build and static ZIP verification. Hub, MCP and WorkBuddy not started.', '',
+          ]
+          (output / 'BUILD-MANIFEST.md').write_text('\n'.join(manifest), encoding='utf-8')
+          print(f'ZIP verified: {archive.name}; SHA-256: {sha}')
+          '@
+          $archive | & $env:MIO_BUILD_PYTHON -
+          if ($LASTEXITCODE -ne 0) { throw 'Package verification failed' }
+
+      - name: Upload only portable ZIP and verification files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mio-taskhub-ded747d-windows-x64
+          path: |
+            ${{ runner.temp }}/mio-artifact/mio-taskhub-ded747d-win-x64.zip
+            ${{ runner.temp }}/mio-artifact/SHA256SUMS.txt
+            ${{ runner.temp }}/mio-artifact/BUILD-MANIFEST.md
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
